@@ -1,4 +1,4 @@
-import { Client, Events, GatewayIntentBits, type Message } from "discord.js";
+import { Client, Events, GatewayIntentBits, type Message, type AttachmentBuilder, type EmbedBuilder } from "discord.js";
 import { config, validateConfig } from "./config";
 import { logger } from "./utils/logger";
 import { NFTService } from "./services/nft.service";
@@ -119,15 +119,15 @@ export class DiscordTezosBot {
             const loadingMessage = await message.reply({ embeds: [loadingEmbed] });
 
             try {
-                const embeds = [];
+                const generated: Array<{ embed: EmbedBuilder; files: AttachmentBuilder[] }> = [];
 
                 // Process NFTs
                 if (hasNFTs && nftResult.data) {
                     for (const nft of nftResult.data) {
-                        const embed = this.embedService.createNFTEmbed(nft);
+                        const result = this.embedService.createNFTEmbed(nft);
 
-                        if (this.embedService.validateEmbed(embed)) {
-                            embeds.push(embed);
+                        if (this.embedService.validateEmbed(result.embed)) {
+                            generated.push(result);
                         } else {
                             logger.warn("Invalid NFT embed generated, skipping");
                         }
@@ -137,24 +137,26 @@ export class DiscordTezosBot {
                 // Process Collections
                 if (hasCollections && collectionResult.data) {
                     for (const collection of collectionResult.data) {
-                        const embed = this.embedService.createCollectionEmbed(collection);
+                        const result = this.embedService.createCollectionEmbed(collection);
 
-                        if (this.embedService.validateEmbed(embed)) {
-                            embeds.push(embed);
+                        if (this.embedService.validateEmbed(result.embed)) {
+                            generated.push(result);
                         } else {
                             logger.warn("Invalid collection embed generated, skipping");
                         }
                     }
                 }
 
-                if (embeds.length === 0) {
+                if (generated.length === 0) {
                     throw new Error("No valid embeds could be generated");
                 }
 
                 // Update the loading message with NFT previews
-                // Discord allows up to 10 embeds per message
-                const embedsToSend = embeds.slice(0, 10);
-                await loadingMessage.edit({ embeds: embedsToSend });
+                // Discord allows up to 10 embeds and 10 attachments per message
+                const toSend = generated.slice(0, 10);
+                const embedsToSend = toSend.map((r) => r.embed);
+                const filesToSend = toSend.flatMap((r) => r.files).slice(0, 10);
+                await loadingMessage.edit({ embeds: embedsToSend, files: filesToSend });
 
                 logger.info(`Successfully sent ${embedsToSend.length} NFT preview(s)`);
             } catch (error) {

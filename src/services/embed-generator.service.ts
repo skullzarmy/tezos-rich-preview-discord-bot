@@ -1,9 +1,18 @@
-import { EmbedBuilder, type ColorResolvable, type Client } from "discord.js";
+import { EmbedBuilder, AttachmentBuilder, type ColorResolvable, type Client } from "discord.js";
 import type { TezosNFT, TezosCollection } from "../types/index.js";
 import { logger } from "../utils/logger.js";
 import { config } from "../config.js";
 
+export interface GeneratedEmbed {
+    embed: EmbedBuilder;
+    files: AttachmentBuilder[];
+}
+
 export class EmbedGeneratorService {
+    // Conservative default; Discord's per-guild attachment limit can be higher,
+    // but bot uploads are capped at 8MB unless the server has boosts.
+    private static readonly MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+
     private discordClient: Client | undefined;
     private colors = {
         primary: 0x2b2d31,
@@ -42,8 +51,9 @@ export class EmbedGeneratorService {
     /**
      * Creates a rich embed for an NFT
      */
-    public createNFTEmbed(nft: TezosNFT): EmbedBuilder {
+    public createNFTEmbed(nft: TezosNFT): GeneratedEmbed {
         const embed = new EmbedBuilder().setColor(this.colors.tezos as ColorResolvable).setTimestamp();
+        const files: AttachmentBuilder[] = [];
 
         // Set title with collection if available - keep concise
         let title = nft.name || "Unknown NFT";
@@ -58,13 +68,26 @@ export class EmbedGeneratorService {
             embed.setDescription(description);
         }
 
-        // Set image
-        if (nft.imageUrl) {
-            embed.setImage(nft.imageUrl);
-        } else if (nft.metadata?.displayUri) {
-            embed.setImage(this.formatIpfsUrl(nft.metadata.displayUri));
-        } else if (nft.metadata?.thumbnailUri) {
-            embed.setThumbnail(this.formatIpfsUrl(nft.metadata.thumbnailUri));
+        // Set image - fully on-chain pieces often ship displayUri/thumbnailUri as
+        // base64 data URIs rather than IPFS/HTTP links, which Discord embeds can't
+        // reference directly. resolveImageSource turns those into an attachment.
+        let imageSet = false;
+        const primaryImage = nft.imageUrl || nft.metadata?.displayUri;
+        if (primaryImage) {
+            const resolved = this.resolveImageSource(primaryImage, "nft-image");
+            if (resolved) {
+                embed.setImage(resolved.url);
+                if (resolved.file) files.push(resolved.file);
+                imageSet = true;
+            }
+        }
+
+        if (!imageSet && nft.metadata?.thumbnailUri) {
+            const resolved = this.resolveImageSource(nft.metadata.thumbnailUri, "nft-thumbnail");
+            if (resolved) {
+                embed.setThumbnail(resolved.url);
+                if (resolved.file) files.push(resolved.file);
+            }
         }
 
         // Add fields
@@ -101,7 +124,7 @@ export class EmbedGeneratorService {
             }
         );
 
-        return embed;
+        return { embed, files };
     }
 
     /**
@@ -139,8 +162,9 @@ export class EmbedGeneratorService {
     /**
      * Creates a rich embed for a collection
      */
-    public createCollectionEmbed(collection: TezosCollection): EmbedBuilder {
+    public createCollectionEmbed(collection: TezosCollection): GeneratedEmbed {
         const embed = new EmbedBuilder().setColor(this.colors.tezos as ColorResolvable).setTimestamp();
+        const files: AttachmentBuilder[] = [];
 
         // Collection name and description
         embed.setTitle(`🎨 ${this.truncateText(collection.name, 200)}`);
@@ -150,7 +174,11 @@ export class EmbedGeneratorService {
 
         // Collection logo
         if (collection.logo) {
-            embed.setThumbnail(this.formatIpfsUrl(collection.logo));
+            const resolved = this.resolveImageSource(collection.logo, "collection-logo");
+            if (resolved) {
+                embed.setThumbnail(resolved.url);
+                if (resolved.file) files.push(resolved.file);
+            }
         }
 
         // Collection stats
@@ -261,7 +289,7 @@ export class EmbedGeneratorService {
             }
         );
 
-        return embed;
+        return { embed, files };
     }
 
     /**
@@ -431,13 +459,82 @@ export class EmbedGeneratorService {
     }
 
     /**
-     * Formats IPFS URLs to use a gateway
+     * Resolves an NFT image/thumbnail source into something a Discord embed can
+     * actually reference. discord.js only accepts http(s) or attachment:// URLs
+     * for embed images - fully on-chain pieces frequently store their
+     * displayUri/thumbnailUri/logo as a base64 `data:` URI instead of an IPFS or
+     * HTTP link, which would otherwise throw a RangeError when passed straight
+     * into setImage()/setThumbnail() and take down the whole preview.
+     *
+     * Returns undefined if the source can't be turned into something usable
+     * (malformed data URI, oversized payload) so callers can fall back or skip.
      */
-    private formatIpfsUrl(url: string): string {
+    private resolveImageSource(
+        url: string,
+        filenameHint: string
+    ): { url: string; file?: AttachmentBuilder } | undefined {
         if (url.startsWith("ipfs://")) {
-            return url.replace("ipfs://", "https://ipfs.io/ipfs/");
+            return { url: url.replace("ipfs://", "https://ipfs.io/ipfs/") };
         }
-        return url;
+
+        if (url.startsWith("data:")) {
+            const parsed = this.parseBase64DataUri(url);
+            if (!parsed) {
+                logger.warn("Skipping unparseable data URI image");
+                return undefined;
+            }
+
+            if (parsed.buffer.length > EmbedGeneratorService.MAX_ATTACHMENT_BYTES) {
+                logger.warn(`Skipping on-chain image, exceeds size limit (${parsed.buffer.length} bytes)`);
+                return undefined;
+            }
+
+            const filename = `${filenameHint}.${this.extensionForMimeType(parsed.mimeType)}`;
+            const file = new AttachmentBuilder(parsed.buffer, { name: filename });
+            return { url: `attachment://${filename}`, file };
+        }
+
+        return { url };
+    }
+
+    /**
+     * Parses a `data:<mime>[;charset=...];base64,<payload>` URI.
+     * Only base64-encoded data URIs are supported (the common case for
+     * on-chain image/SVG metadata); percent-encoded data URIs are rejected.
+     */
+    private parseBase64DataUri(uri: string): { mimeType: string; buffer: Buffer } | undefined {
+        const commaIndex = uri.indexOf(",");
+        if (commaIndex === -1) return undefined;
+
+        const header = uri.slice("data:".length, commaIndex);
+        if (!header.includes(";base64")) return undefined;
+
+        const mimeType = header.split(";")[0] || "application/octet-stream";
+        const payload = uri.slice(commaIndex + 1);
+
+        try {
+            const buffer = Buffer.from(payload, "base64");
+            if (buffer.length === 0) return undefined;
+            return { mimeType, buffer };
+        } catch {
+            return undefined;
+        }
+    }
+
+    /**
+     * Maps an image MIME type to a file extension for the attachment filename.
+     */
+    private extensionForMimeType(mimeType: string): string {
+        const subtype = mimeType.split("/")[1]?.split("+")[0]?.toLowerCase();
+        const known: Record<string, string> = {
+            png: "png",
+            jpeg: "jpg",
+            jpg: "jpg",
+            gif: "gif",
+            webp: "webp",
+            svg: "svg",
+        };
+        return known[subtype ?? ""] ?? "png";
     }
 
     /**
