@@ -1,0 +1,59 @@
+# Example systemd unit for running this bot as a native Linux service.
+# This is an alternative to the pm2 / Docker workflows already documented
+# in DEPLOYMENT.md — use whichever fits your host.
+#
+# Install:
+#   sudo cp discord-tezos-previews.service.example /etc/systemd/system/discord-tezos-previews.service
+#   sudo nano /etc/systemd/system/discord-tezos-previews.service   # fill in the placeholders below
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now discord-tezos-previews
+#
+# See SYSTEMD.md for the full walkthrough (creating the service user,
+# picking values for the placeholders, log inspection, updates, etc).
+
+[Unit]
+Description=Discord Tezos NFT Previews Bot
+Documentation=https://github.com/<your-org>/discord-tezos-previews
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Dedicated, unprivileged user/group that owns the checkout below.
+# Create with: sudo useradd --system --create-home --shell /usr/sbin/nologin tezosbot
+User=tezosbot
+Group=tezosbot
+
+# Absolute path to the repo checkout (contains package.json, dist/, .env, logs/).
+WorkingDirectory=/opt/discord-tezos-previews
+
+# Absolute path to the bun binary for the User above.
+# Find it with: sudo -u tezosbot bash -lc 'which bun'
+# (bun installs to ~/.bun/bin/bun by default, i.e. /home/tezosbot/.bun/bin/bun)
+ExecStart=/home/tezosbot/.bun/bin/bun run /opt/discord-tezos-previews/dist/index.js
+
+# Secrets (DISCORD_BOT_TOKEN, etc.) live in .env, loaded the same way `bun run`
+# would load it via dotenv — systemd doesn't need to know about it directly,
+# but EnvironmentFile is included here in case you want systemd itself to see
+# NODE_ENV/LOG_LEVEL without touching .env.
+EnvironmentFile=-/opt/discord-tezos-previews/.env
+
+# Restart on crash, but back off if it's crash-looping.
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Bot logs to ./logs/*.log (via winston) and to stdout/stderr (via journald).
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=discord-tezos-previews
+
+# Basic hardening — tighten further if your distro's systemd supports it
+# (ProtectSystem=strict, ProtectHome=true, etc. are safe to add here too).
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

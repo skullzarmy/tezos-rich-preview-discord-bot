@@ -125,6 +125,12 @@ bun run build
 bun start
 ```
 
+## systemd Deployment
+
+For running directly on a persistent Linux host (no Docker, no pm2), see
+[SYSTEMD.md](./SYSTEMD.md) and the example unit file,
+[discord-tezos-previews.service.example](./discord-tezos-previews.service.example).
+
 ## Docker Deployment
 
 ### Using Docker Compose (Recommended)
